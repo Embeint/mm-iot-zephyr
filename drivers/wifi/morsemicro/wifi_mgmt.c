@@ -303,7 +303,7 @@ static int morsemicro_mgmt_iface_status(const struct device *dev, struct wifi_if
 		status->ssid_len = ap_args->ssid_len;
 		status->iface_mode = WIFI_MODE_AP;
 		status->band = WIFI_FREQ_BAND_SUB_1_GHZ;
-		status->link_mode = WIFI_LINK_MODE_UNKNOWN;
+		status->link_mode = WIFI_HALOW;
 		status->mfp = ap_args->pmf_mode == MMWLAN_PMF_DISABLED ? WIFI_MFP_DISABLE
 								       : WIFI_MFP_REQUIRED;
 
@@ -340,7 +340,7 @@ static int morsemicro_mgmt_iface_status(const struct device *dev, struct wifi_if
 	status->ssid_len = dev_data->sta.sta_args.ssid_len;
 	status->iface_mode = WIFI_MODE_INFRA;
 	status->band = WIFI_FREQ_BAND_SUB_1_GHZ;
-	status->link_mode = WIFI_LINK_MODE_UNKNOWN;
+	status->link_mode = WIFI_HALOW;
 	status->mfp = dev_data->sta.sta_args.pmf_mode == MMWLAN_PMF_DISABLED ? WIFI_MFP_DISABLE
 									     : WIFI_MFP_REQUIRED;
 
@@ -661,7 +661,7 @@ static void morsemicro_ap_sta_status_cb(const struct mmwlan_ap_sta_status *sta_s
 
 	memcpy(sta_info.mac, sta_status->mac_addr, WIFI_MAC_ADDR_LEN);
 	sta_info.mac_length = WIFI_MAC_ADDR_LEN;
-	sta_info.link_mode = WIFI_LINK_MODE_UNKNOWN;
+	sta_info.link_mode = WIFI_HALOW;
 
 	if (sta_status->state == MMWLAN_AP_STA_AUTHORIZED) {
 		wifi_mgmt_raise_ap_sta_connected_event(vif_data->iface, &sta_info);
