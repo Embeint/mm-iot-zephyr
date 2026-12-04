@@ -278,15 +278,55 @@ static int morsemicro_mgmt_disconnect(const struct device *dev)
 	return ret;
 }
 
-static uint16_t morsemicro_vif_channel(enum mmwlan_vif vif)
+static enum wifi_frequency_bandwidths morsemicro_s1g_bandwidth(uint8_t bw_mhz)
 {
+	switch (bw_mhz) {
+	case 1:
+		return WIFI_FREQ_BANDWIDTH_1MHZ;
+	case 2:
+		return WIFI_FREQ_BANDWIDTH_2MHZ;
+	case 4:
+		return WIFI_FREQ_BANDWIDTH_4MHZ;
+	case 8:
+		return WIFI_FREQ_BANDWIDTH_8MHZ;
+	default:
+		return WIFI_FREQ_BANDWIDTH_UNKNOWN;
+	}
+}
+
+static void morsemicro_vif_channel(const struct morsemicro_data *dev_data, enum mmwlan_vif vif,
+				   struct wifi_iface_status *status)
+{
+	const struct mmwlan_s1g_channel_list *channel_list = dev_data->channel_list;
 	struct mmwlan_vif_channel_info info;
 
 	if (mmwlan_get_vif_channel_info(vif, &info) != MMWLAN_SUCCESS) {
 		LOG_WRN("Could not get channel info");
-		return 0;
+		status->channel = 0;
+		return;
 	}
-	return info.s1g_chan_num;
+	status->channel = info.s1g_chan_num;
+
+	if (channel_list == NULL) {
+		return;
+	}
+
+	/* The operating channel's regulatory entry holds its bandwidth */
+	for (unsigned int i = 0; i < channel_list->num_channels; i++) {
+		const struct mmwlan_s1g_channel *chan = &channel_list->channels[i];
+
+		if (chan->s1g_chan_num != info.s1g_chan_num) {
+			continue;
+		}
+
+		if (chan->global_operating_class == MMWLAN_SKIP_OP_CLASS_CHECK ||
+		    chan->s1g_operating_class == MMWLAN_SKIP_OP_CLASS_CHECK ||
+		    chan->global_operating_class == (int16_t)info.op_class ||
+		    chan->s1g_operating_class == (int16_t)info.op_class) {
+			status->bandwidth = morsemicro_s1g_bandwidth(chan->bw_mhz);
+			return;
+		}
+	}
 }
 
 static int morsemicro_mgmt_iface_status(const struct device *dev, struct wifi_iface_status *status)
@@ -324,7 +364,7 @@ static int morsemicro_mgmt_iface_status(const struct device *dev, struct wifi_if
 				LOG_ERR("Could not get AP BSSID");
 			}
 
-			status->channel = morsemicro_vif_channel(MMWLAN_VIF_AP);
+			morsemicro_vif_channel(dev_data, MMWLAN_VIF_AP, status);
 			status->beacon_interval = ap_args->beacon_interval_tus
 							  ? ap_args->beacon_interval_tus
 							  : MMWLAN_DEFAULT_AP_BEACON_INTERVAL_TUS;
@@ -360,7 +400,7 @@ static int morsemicro_mgmt_iface_status(const struct device *dev, struct wifi_if
 		if (mmwlan_get_bssid(status->bssid) != MMWLAN_SUCCESS) {
 			LOG_ERR("Could not get AP BSSID");
 		}
-		status->channel = morsemicro_vif_channel(MMWLAN_VIF_STA);
+		morsemicro_vif_channel(dev_data, MMWLAN_VIF_STA, status);
 		/* No mmwlan API exposes the beacon interval of the connected AP */
 		status->beacon_interval = 0;
 	}
