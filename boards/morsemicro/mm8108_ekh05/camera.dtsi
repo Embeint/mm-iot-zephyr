@@ -1,0 +1,68 @@
+/*
+ * Copyright 2026 Morse Micro
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/video/video-interfaces.h>
+
+/ {
+	chosen {
+		zephyr,camera = &dcmi;
+	};
+};
+
+/* OV5640 module on the 18-pin camera header (H13).
+ * The schematic lists the OV7670 address (0x21), the OV5640 responds on 0x3C.
+ *
+ * Disabled by default, as the MCO output runs from boot once enabled. Applications
+ * using the camera enable `&ov5640`, `&dcmi` and `&mco1`.
+ */
+&i2c1 {
+	ov5640: ov5640@3c {
+		compatible = "ovti,ov5640";
+		reg = <0x3c>;
+		reset-gpios = <&gpioe 2 GPIO_ACTIVE_LOW>;
+		powerdown-gpios = <&gpioe 3 GPIO_ACTIVE_HIGH>;
+		status = "disabled";
+
+		port {
+			ov5640_ep_out: endpoint {
+				remote-endpoint-label = "dcmi_ep_in";
+				bus-type = <VIDEO_BUS_TYPE_PARALLEL>;
+				hsync-active = <0>;
+				vsync-active = <0>;
+				pclk-sample = <1>;
+			};
+		};
+	};
+};
+
+&dcmi {
+	pinctrl-0 = <&dcmi_hsync_pd8 &dcmi_pixclk_pd9 &dcmi_vsync_pb7
+		     &dcmi_d0_pc6 &dcmi_d1_pc7 &dcmi_d2_pc8 &dcmi_d3_pc9
+		     &dcmi_d4_pe4 &dcmi_d5_pb6 &dcmi_d6_pe5 &dcmi_d7_pe6>;
+	pinctrl-names = "default";
+	status = "disabled";
+
+	port {
+		dcmi_ep_in: endpoint {
+			remote-endpoint-label = "ov5640_ep_out";
+			bus-width = <8>;
+			hsync-active = <0>;
+			vsync-active = <0>;
+			pclk-sample = <1>;
+		};
+	};
+};
+
+/* Camera XCLK on PA8. The OV5640 driver timings assume a 24 MHz input clock,
+ * which HSI48 / 2 provides exactly (HSE is 30 MHz).
+ */
+&mco1 {
+	clocks = <&rcc STM32_SRC_HSI48 MCO1_SEL(8)>;
+	prescaler = <MCO1_PRE(MCO_PRE_DIV_2)>;
+	pinctrl-0 = <&rcc_mco_pa8>;
+	pinctrl-names = "default";
+	status = "disabled";
+};

@@ -10,6 +10,7 @@
 
 #include "qwiic.dtsi"
 #include "mikro_bus.dtsi"
+#include "camera.dtsi"
 
 / {
 	model = "Morse Micro MM8108-EKH05 Evaluation Kit";
