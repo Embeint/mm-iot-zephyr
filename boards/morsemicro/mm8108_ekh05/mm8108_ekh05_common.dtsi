@@ -232,9 +232,13 @@ stm32_lp_tick_source: &lptim1 {
 	status = "okay";
 };
 
+&adc4_common {
+	st,adc-prescaler = <4>;
+	status = "okay";
+};
+
 &adc4 {
 	status = "okay";
-	st,adc-prescaler = <4>;
 };
 
 &vbat4 {
