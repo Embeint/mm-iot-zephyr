@@ -82,6 +82,7 @@ set(SRCS
     ${MMIOT_ROOT}/framework/morselib/src/driver/driver_task.c
     ${MMIOT_ROOT}/framework/morselib/src/driver/puff/puff.c
     ${MMIOT_ROOT}/framework/morselib/src/driver/morse_crc/morse_crc.c
+    ${MMIOT_ROOT}/framework/morselib/src/driver/morse_driver/chip_if.c
     ${MMIOT_ROOT}/framework/morselib/src/driver/morse_driver/command.c
     ${MMIOT_ROOT}/framework/morselib/src/driver/morse_driver/coredump.c
     ${MMIOT_ROOT}/framework/morselib/src/driver/morse_driver/event.c
@@ -93,7 +94,6 @@ set(SRCS
     ${MMIOT_ROOT}/framework/morselib/src/driver/morse_driver/skbq.c
     ${MMIOT_ROOT}/framework/morselib/src/driver/transport/sdio.c
     ${MMIOT_ROOT}/framework/morselib/src/driver/transport/sdio_spi.c
-    ${MMIOT_ROOT}/framework/morselib/src/emmet/emmet_stubs.c
 )
 
 if (CONFIG_WIFI_MORSEMICRO_AP_MODE)
@@ -107,7 +107,6 @@ endif ()
 set(INC
     ${MMIOT_ROOT}/framework/morselib/src/
     ${MMIOT_ROOT}/framework/morselib/src/internal
-    ${MMIOT_ROOT}/framework/morselib/src/emmet
     ${MMIOT_ROOT}/framework/morselib/src/umac/rc/mmrc_osal
     ${MMIOT_ROOT}/framework/morselib/mmrc/src/core
 )
