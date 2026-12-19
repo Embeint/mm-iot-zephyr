@@ -185,6 +185,322 @@ void mmhal_wlan_set_spi_irq_enabled(bool enabled)
 	}
 }
 
+#ifdef CONFIG_WIFI_MORSEMICRO_SPI_COALESCE
+
+/*
+ * SDIO over SPI transport, replacing the weak implementation in the SDK (sdio_spi.c).
+ *
+ * The SDK implementation performs every control byte (start/stop tokens, CRC bytes,
+ * command responses) as a separate SPI transfer. Each transfer has a fixed driver
+ * overhead that dominates the bus time of a single byte, limiting throughput.
+ *
+ * This implementation places the same bytes on the bus, but combines the fixed parts of
+ * each protocol phase into single contiguous transfers. Contiguous buffers are used
+ * instead of scatter lists as DMA backed SPI drivers perform each buffer segment as an
+ * independent DMA transfer. Only the variable length polling loops remain byte-by-byte.
+ */
+
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/crc.h>
+
+#define SDIO_SPI_MAX_BUS_ATTEMPTS 200
+#define SDIO_SPI_MAX_RSP_ATTEMPTS 4
+
+#define SDIO_SPI_TKN_MULTI_WRITE        0xFC
+#define SDIO_SPI_TKN_READ_SINGLE_WRITE  0xFE
+#define SDIO_SPI_TKN_STOP_TRANSACTION   0xFD
+#define SDIO_SPI_TKN_DATA_RSP_ACCEPTED  (0xE1 | (0x02 << 1))
+#define SDIO_SPI_TKN_DATA_RSP_REJ_CRC   (0xE1 | (0x05 << 1))
+#define SDIO_SPI_TKN_DATA_RSP_REJ_WRITE (0xE1 | (0x06 << 1))
+
+#define SDIO_DIR_HOST_TO_CARD BIT(6)
+#define SDIO_CMD52            52
+#define SDIO_CMD53            53
+#define SDIO_CMD63            63
+
+#define SDIO_SPI_CMD_LEN        6
+/* Command, followed by the first two response bytes */
+#define SDIO_SPI_CMD_XFER_LEN   (SDIO_SPI_CMD_LEN + 2)
+/* Largest SDIO block size */
+#define SDIO_SPI_BLOCK_MAX      512
+/* Dummy byte, start token, block, CRC16, response token */
+#define SDIO_SPI_WRITE_OVERHEAD 5
+#define SDIO_SPI_BOUNCE_LEN     (SDIO_SPI_BLOCK_MAX + SDIO_SPI_WRITE_OVERHEAD)
+
+/* Buffers must reside in RAM for DMA, access is serialised by the morselib transport */
+static uint8_t sdio_spi_tx[SDIO_SPI_BOUNCE_LEN] __aligned(4);
+static uint8_t sdio_spi_rx[SDIO_SPI_BOUNCE_LEN] __aligned(4);
+static uint8_t sdio_spi_idle[SDIO_SPI_BOUNCE_LEN] __aligned(4) = {
+	[0 ... SDIO_SPI_BOUNCE_LEN - 1] = 0xFF,
+};
+
+static int sdio_spi_xfer(const uint8_t *tx, uint8_t *rx, size_t len)
+{
+	const struct spi_buf tx_buf = {.buf = (void *)tx, .len = len};
+	const struct spi_buf rx_buf = {.buf = rx, .len = len};
+	const struct spi_buf_set tx_set = {.buffers = &tx_buf, .count = 1};
+	const struct spi_buf_set rx_set = {.buffers = &rx_buf, .count = 1};
+	int ret;
+
+	ret = spi_transceive(bus_config.spi.bus, &bus_config.spi.config, &tx_set, &rx_set);
+	if (ret < 0) {
+		LOG_ERR("Unhandled error %d in spi_transceive()", ret);
+	}
+	return ret;
+}
+
+static uint8_t sdio_spi_receive(void)
+{
+	return mmhal_wlan_spi_rw(0xFF);
+}
+
+static bool sdio_spi_wait_ready(void)
+{
+	uint8_t result = 0;
+
+	for (int attempt = 0; attempt < SDIO_SPI_MAX_BUS_ATTEMPTS; attempt++) {
+		result = sdio_spi_receive();
+		if (result == 0xFF) {
+			return true;
+		}
+	}
+	LOG_WRN("Bus not ready after %d attempts (0x%02x)", SDIO_SPI_MAX_BUS_ATTEMPTS, result);
+	return false;
+}
+
+int mmhal_wlan_sdio_cmd(uint8_t cmd_idx, uint32_t arg, uint32_t *rsp)
+{
+	uint8_t *cmd = sdio_spi_tx;
+	uint8_t status, data;
+	int ret;
+
+	if ((cmd_idx != SDIO_CMD63) && !sdio_spi_wait_ready()) {
+		LOG_WRN("CMD%u: Unable to send cmd -- bus not ready", cmd_idx);
+		return MMHAL_SDIO_DATA_TIMEOUT;
+	}
+
+	cmd[0] = cmd_idx | SDIO_DIR_HOST_TO_CARD;
+	sys_put_be32(arg, &cmd[1]);
+	if ((cmd_idx == SDIO_CMD52) || (cmd_idx == SDIO_CMD53)) {
+		/* crc7_be() returns the CRC left justified, LSB is the end bit */
+		cmd[5] = crc7_be(0x00, cmd, SDIO_SPI_CMD_LEN - 1) | 0x01;
+	} else {
+		cmd[5] = 0xFF;
+	}
+	/* Clock out the first two response bytes in the same transfer */
+	cmd[6] = 0xFF;
+	cmd[7] = 0xFF;
+
+	if (sdio_spi_xfer(cmd, sdio_spi_rx, SDIO_SPI_CMD_XFER_LEN) < 0) {
+		return MMHAL_SDIO_OTHER_ERROR;
+	}
+
+	/* R5 response: status byte, followed by data byte */
+	status = sdio_spi_rx[SDIO_SPI_CMD_LEN];
+	data = sdio_spi_rx[SDIO_SPI_CMD_LEN + 1];
+	for (int attempt = 1; (status == 0xFF) && (attempt < SDIO_SPI_MAX_BUS_ATTEMPTS);
+	     attempt++) {
+		status = data;
+		data = sdio_spi_receive();
+	}
+
+	if (status != 0x00) {
+		ret = MMHAL_SDIO_OTHER_ERROR;
+	} else if ((cmd_idx == SDIO_CMD53) && (data != 0x00)) {
+		ret = MMHAL_SDIO_OTHER_ERROR;
+	} else {
+		ret = 0;
+	}
+
+	if ((ret != 0) && ((cmd_idx == SDIO_CMD52) || (cmd_idx == SDIO_CMD53))) {
+		/* CMD0/CMD63 are expected to fail during startup, only report data commands.
+		 * Higher layers retry or drop the operation without reporting it.
+		 */
+		static uint32_t cmd_failures;
+
+		cmd_failures++;
+		LOG_WRN_RATELIMIT("CMD%u: invalid response (0x%02x 0x%02x), %u total", cmd_idx,
+				  status, data, cmd_failures);
+	}
+
+	if (rsp != NULL) {
+		*rsp = data;
+	}
+	return ret;
+}
+
+static int sdio_spi_data_rsp_check(uint8_t token)
+{
+	switch (token) {
+	case SDIO_SPI_TKN_DATA_RSP_ACCEPTED:
+		return 0;
+	case SDIO_SPI_TKN_DATA_RSP_REJ_CRC:
+		LOG_WRN("WR: rejected due to CRC");
+		return MMHAL_SDIO_DATA_CRC_ERROR;
+	case SDIO_SPI_TKN_DATA_RSP_REJ_WRITE:
+		LOG_WRN("WR: write error");
+		return MMHAL_SDIO_OTHER_ERROR;
+	default:
+		LOG_WRN("WR: invalid/no token received (0x%02x)", token);
+		return MMHAL_SDIO_OTHER_ERROR;
+	}
+}
+
+static int sdio_spi_cmd53_put_data(const struct mmhal_wlan_sdio_cmd53_write_args *args)
+{
+	uint8_t start_tkn = SDIO_SPI_TKN_READ_SINGLE_WRITE;
+	const uint8_t *data = args->data;
+	uint32_t cnt = args->transfer_length;
+	int ret = MMHAL_SDIO_OTHER_ERROR;
+	uint32_t size;
+
+	if (args->block_size != 0) {
+		size = args->block_size;
+		if (cnt > 1) {
+			start_tkn = SDIO_SPI_TKN_MULTI_WRITE;
+		}
+	} else {
+		size = cnt;
+	}
+
+	while (cnt > 0) {
+		uint16_t crc16 = crc16_itu_t(0, data, size);
+		uint8_t rsp;
+
+		if (args->block_size == 0) {
+			cnt = 0;
+		} else {
+			cnt--;
+		}
+
+		if (!sdio_spi_wait_ready()) {
+			ret = MMHAL_SDIO_DATA_TIMEOUT;
+			goto exit;
+		}
+
+		if (size <= SDIO_SPI_BLOCK_MAX) {
+			/* Dummy byte, start token, data, CRC and first response byte */
+			sdio_spi_tx[0] = 0xFF;
+			sdio_spi_tx[1] = start_tkn;
+			memcpy(&sdio_spi_tx[2], data, size);
+			sys_put_be16(crc16, &sdio_spi_tx[2 + size]);
+			sdio_spi_tx[4 + size] = 0xFF;
+			if (sdio_spi_xfer(sdio_spi_tx, sdio_spi_rx,
+					  size + SDIO_SPI_WRITE_OVERHEAD) < 0) {
+				goto exit;
+			}
+			rsp = sdio_spi_rx[4 + size];
+		} else {
+			(void)sdio_spi_receive();
+			(void)mmhal_wlan_spi_rw(start_tkn);
+			mmhal_wlan_spi_write_buf(data, size);
+			(void)mmhal_wlan_spi_rw(crc16 >> 8);
+			(void)mmhal_wlan_spi_rw(crc16 & 0xFF);
+			rsp = sdio_spi_receive();
+		}
+		data += size;
+
+		for (int attempt = 1; (rsp == 0xFF) && (attempt < SDIO_SPI_MAX_RSP_ATTEMPTS);
+		     attempt++) {
+			rsp = sdio_spi_receive();
+		}
+
+		ret = sdio_spi_data_rsp_check(rsp);
+		if (ret != 0) {
+			goto exit;
+		}
+	}
+
+exit:
+	if (start_tkn == SDIO_SPI_TKN_MULTI_WRITE) {
+		/* Stop token, followed by the first ready poll */
+		sdio_spi_tx[0] = SDIO_SPI_TKN_STOP_TRANSACTION;
+		sdio_spi_tx[1] = 0xFF;
+		if ((sdio_spi_xfer(sdio_spi_tx, sdio_spi_rx, 2) == 0) && (sdio_spi_rx[1] == 0xFF)) {
+			return ret;
+		}
+	}
+	(void)sdio_spi_wait_ready();
+	return ret;
+}
+
+static int sdio_spi_cmd53_get_data(const struct mmhal_wlan_sdio_cmd53_read_args *args)
+{
+	uint8_t *data = args->data;
+	uint32_t byte_cnt;
+
+	if (args->block_size == 0) {
+		byte_cnt = args->transfer_length;
+	} else {
+		byte_cnt = args->transfer_length * args->block_size;
+	}
+
+	while (byte_cnt > 0) {
+		uint32_t size = byte_cnt;
+		uint16_t rx_crc16;
+		uint8_t token = 0;
+
+		for (int attempt = 0; attempt < SDIO_SPI_MAX_BUS_ATTEMPTS; attempt++) {
+			token = sdio_spi_receive();
+			if (token == SDIO_SPI_TKN_READ_SINGLE_WRITE) {
+				break;
+			}
+		}
+		if (token != SDIO_SPI_TKN_READ_SINGLE_WRITE) {
+			LOG_WRN("Timeout waiting for CMD53 read ready");
+			return MMHAL_SDIO_DATA_TIMEOUT;
+		}
+
+		if ((args->block_size != 0) && (args->block_size < byte_cnt)) {
+			size = args->block_size;
+		}
+
+		if (size <= SDIO_SPI_BLOCK_MAX) {
+			/* Data and CRC in a single transfer */
+			if (sdio_spi_xfer(sdio_spi_idle, sdio_spi_rx, size + 2) < 0) {
+				return MMHAL_SDIO_OTHER_ERROR;
+			}
+			memcpy(data, sdio_spi_rx, size);
+			rx_crc16 = sys_get_be16(&sdio_spi_rx[size]);
+		} else {
+			mmhal_wlan_spi_read_buf(data, size);
+			rx_crc16 = sdio_spi_receive() << 8;
+			rx_crc16 |= sdio_spi_receive();
+		}
+
+		if (crc16_itu_t(0, data, size) != rx_crc16) {
+			LOG_WRN("RD: CRC failed");
+			return MMHAL_SDIO_DATA_CRC_ERROR;
+		}
+
+		data += size;
+		byte_cnt -= size;
+	}
+	return 0;
+}
+
+int mmhal_wlan_sdio_cmd53_write(const struct mmhal_wlan_sdio_cmd53_write_args *args)
+{
+	int ret = mmhal_wlan_sdio_cmd(SDIO_CMD53, args->sdio_arg, NULL);
+
+	if ((ret == 0) && (args->transfer_length > 0)) {
+		ret = sdio_spi_cmd53_put_data(args);
+	}
+	return ret;
+}
+
+int mmhal_wlan_sdio_cmd53_read(const struct mmhal_wlan_sdio_cmd53_read_args *args)
+{
+	int ret = mmhal_wlan_sdio_cmd(SDIO_CMD53, args->sdio_arg, NULL);
+
+	if ((ret == 0) && (args->transfer_length > 0)) {
+		ret = sdio_spi_cmd53_get_data(args);
+	}
+	return ret;
+}
+
+#endif /* CONFIG_WIFI_MORSEMICRO_SPI_COALESCE */
+
 static int morsemicro_bus_init(const struct device *dev)
 {
 	bus_config = ((const struct morsemicro_config *)dev->config)->bus_config;

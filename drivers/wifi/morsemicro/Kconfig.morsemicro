@@ -41,6 +41,19 @@ config WIFI_MORSEMICRO_BUS_SDIO
 		$(dt_compat_on_bus,$(DT_COMPAT_MORSEMICRO_MM8108),sd)
 	select SDIO_STACK
 
+config WIFI_MORSEMICRO_SPI_COALESCE
+	bool "Coalesce SDIO over SPI protocol transfers"
+	depends on WIFI_MORSEMICRO_BUS_SPI
+	# MM6108 external crystal init requires a delay after every protocol byte
+	depends on !DT_HAS_MORSEMICRO_MM6108_ENABLED
+	default y
+	select CRC
+	help
+	  Replace the SDIO over SPI transport with an implementation that
+	  combines command, token, data and CRC bytes into single contiguous
+	  SPI transfers, instead of performing each control byte as its own
+	  transfer. The bytes on the bus are unchanged.
+
 # The Morse device sits as a child of the SDHC controller on the SDIO bus, so it must
 # initialize after it (SDHC_INIT_PRIORITY defaults to 85).
 config WIFI_INIT_PRIORITY
