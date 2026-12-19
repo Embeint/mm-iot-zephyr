@@ -297,11 +297,50 @@
 	};
 };
 
-/* W25Q16JV 16 Mbit QSPI NOR flash (U1).
- * The controller also keeps the chip select deasserted, without which the
- * floating line leaves the flash out of standby and drawing several hundred uA.
- * No sleep pin state is defined for the same reason.
+/* W25Q16JV 16 Mbit QSPI NOR flash (U1) sleep pin state.
+ * The OCTOSPI only drives the IO lines during transfers, and the flash has no
+ * internal pull-ups on IO2 (/WP) and IO3 (/HOLD). Hold every line at a
+ * defined level while the controller is suspended: chip select deasserted,
+ * clock at its mode 0 idle level and the IO lines pulled up.
  */
+&pinctrl {
+	w25q16jv_ncs_sleep_pa2: w25q16jv_ncs_sleep_pa2 {
+		pinmux = <STM32_PINMUX('A', 2, GPIO)>;
+		output-high;
+		slew-rate = "low-speed";
+	};
+
+	w25q16jv_clk_sleep_pa3: w25q16jv_clk_sleep_pa3 {
+		pinmux = <STM32_PINMUX('A', 3, GPIO)>;
+		output-low;
+		slew-rate = "low-speed";
+	};
+
+	w25q16jv_io0_sleep_pb1: w25q16jv_io0_sleep_pb1 {
+		pinmux = <STM32_PINMUX('B', 1, GPIO)>;
+		bias-pull-up;
+		slew-rate = "low-speed";
+	};
+
+	w25q16jv_io1_sleep_pb0: w25q16jv_io1_sleep_pb0 {
+		pinmux = <STM32_PINMUX('B', 0, GPIO)>;
+		bias-pull-up;
+		slew-rate = "low-speed";
+	};
+
+	w25q16jv_io2_sleep_pa7: w25q16jv_io2_sleep_pa7 {
+		pinmux = <STM32_PINMUX('A', 7, GPIO)>;
+		bias-pull-up;
+		slew-rate = "low-speed";
+	};
+
+	w25q16jv_io3_sleep_pa6: w25q16jv_io3_sleep_pa6 {
+		pinmux = <STM32_PINMUX('A', 6, GPIO)>;
+		bias-pull-up;
+		slew-rate = "low-speed";
+	};
+};
+
 &octospi1 {
 	compatible = "st,stm32-ospi-controller";
 	clock-frequency = <DT_FREQ_M(80)>;
@@ -310,7 +349,10 @@
 	pinctrl-0 = <&octospim_p1_clk_pa3 &octospim_p1_ncs_pa2
 		     &octospim_p1_io0_pb1 &octospim_p1_io1_pb0
 		     &octospim_p1_io2_pa7 &octospim_p1_io3_pa6>;
-	pinctrl-names = "default";
+	pinctrl-1 = <&w25q16jv_ncs_sleep_pa2 &w25q16jv_clk_sleep_pa3
+		     &w25q16jv_io0_sleep_pb1 &w25q16jv_io1_sleep_pb0
+		     &w25q16jv_io2_sleep_pa7 &w25q16jv_io3_sleep_pa6>;
+	pinctrl-names = "default", "sleep";
 	status = "okay";
 
 	w25q16jv: nor-flash@0 {
