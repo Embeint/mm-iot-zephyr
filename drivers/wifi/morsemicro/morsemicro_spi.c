@@ -197,7 +197,12 @@ void mmhal_wlan_set_spi_irq_enabled(bool enabled)
  * This implementation places the same bytes on the bus, but combines the fixed parts of
  * each protocol phase into single contiguous transfers. Contiguous buffers are used
  * instead of scatter lists as DMA backed SPI drivers perform each buffer segment as an
- * independent DMA transfer. Only the variable length polling loops remain byte-by-byte.
+ * independent DMA transfer.
+ *
+ * Command and block write transfers clock in one byte more than the typical response
+ * latency. Received bytes not consumed by the response are kept and used by subsequent
+ * polls before more bytes are clocked from the bus. Only the variable length polling
+ * loops remain byte-by-byte.
  */
 
 #include <zephyr/sys/byteorder.h>
@@ -219,12 +224,14 @@ void mmhal_wlan_set_spi_irq_enabled(bool enabled)
 #define SDIO_CMD63            63
 
 #define SDIO_SPI_CMD_LEN        6
-/* Command, followed by the first two response bytes */
-#define SDIO_SPI_CMD_XFER_LEN   (SDIO_SPI_CMD_LEN + 2)
+/* Command, followed by the first three response bytes */
+#define SDIO_SPI_CMD_RSP_LEN    3
+#define SDIO_SPI_CMD_XFER_LEN   (SDIO_SPI_CMD_LEN + SDIO_SPI_CMD_RSP_LEN)
 /* Largest SDIO block size */
 #define SDIO_SPI_BLOCK_MAX      512
-/* Dummy byte, start token, block, CRC16, response token */
-#define SDIO_SPI_WRITE_OVERHEAD 5
+/* Dummy byte, start token, block, CRC16, first two response bytes */
+#define SDIO_SPI_WRITE_RSP_LEN  2
+#define SDIO_SPI_WRITE_OVERHEAD (4 + SDIO_SPI_WRITE_RSP_LEN)
 #define SDIO_SPI_BOUNCE_LEN     (SDIO_SPI_BLOCK_MAX + SDIO_SPI_WRITE_OVERHEAD)
 
 /* Buffers must reside in RAM for DMA, access is serialised by the morselib transport */
@@ -249,8 +256,29 @@ static int sdio_spi_xfer(const uint8_t *tx, uint8_t *rx, size_t len)
 	return ret;
 }
 
+/* Bytes clocked in by a previous transfer, not yet consumed */
+static uint8_t sdio_spi_ahead[MAX(SDIO_SPI_CMD_RSP_LEN, SDIO_SPI_WRITE_RSP_LEN)];
+static uint8_t sdio_spi_ahead_pos, sdio_spi_ahead_len;
+
+static void sdio_spi_ahead_set(const uint8_t *buf, size_t len)
+{
+	memcpy(sdio_spi_ahead, buf, len);
+	sdio_spi_ahead_pos = 0;
+	sdio_spi_ahead_len = len;
+}
+
+/* Bytes clocked in before a host transmission no longer describe the bus state */
+static void sdio_spi_ahead_clear(void)
+{
+	sdio_spi_ahead_pos = 0;
+	sdio_spi_ahead_len = 0;
+}
+
 static uint8_t sdio_spi_receive(void)
 {
+	if (sdio_spi_ahead_pos < sdio_spi_ahead_len) {
+		return sdio_spi_ahead[sdio_spi_ahead_pos++];
+	}
 	return mmhal_wlan_spi_rw(0xFF);
 }
 
@@ -287,17 +315,20 @@ int mmhal_wlan_sdio_cmd(uint8_t cmd_idx, uint32_t arg, uint32_t *rsp)
 	} else {
 		cmd[5] = 0xFF;
 	}
-	/* Clock out the first two response bytes in the same transfer */
-	cmd[6] = 0xFF;
-	cmd[7] = 0xFF;
+	/* Clock in the first response bytes in the same transfer */
+	memset(&cmd[SDIO_SPI_CMD_LEN], 0xFF, SDIO_SPI_CMD_RSP_LEN);
 
+	sdio_spi_ahead_clear();
 	if (sdio_spi_xfer(cmd, sdio_spi_rx, SDIO_SPI_CMD_XFER_LEN) < 0) {
 		return MMHAL_SDIO_OTHER_ERROR;
 	}
+	sdio_spi_ahead_set(&sdio_spi_rx[SDIO_SPI_CMD_LEN], SDIO_SPI_CMD_RSP_LEN);
 
-	/* R5 response: status byte, followed by data byte */
-	status = sdio_spi_rx[SDIO_SPI_CMD_LEN];
-	data = sdio_spi_rx[SDIO_SPI_CMD_LEN + 1];
+	/* R5 response: status byte, followed by data byte. Any following bytes are left for
+	 * the next poll, for CMD53 reads they may contain the data start token.
+	 */
+	status = sdio_spi_receive();
+	data = sdio_spi_receive();
 	for (int attempt = 1; (status == 0xFF) && (attempt < SDIO_SPI_MAX_BUS_ATTEMPTS);
 	     attempt++) {
 		status = data;
@@ -379,18 +410,22 @@ static int sdio_spi_cmd53_put_data(const struct mmhal_wlan_sdio_cmd53_write_args
 		}
 
 		if (size <= SDIO_SPI_BLOCK_MAX) {
-			/* Dummy byte, start token, data, CRC and first response byte */
+			/* Dummy byte, start token, data, CRC and first response bytes */
 			sdio_spi_tx[0] = 0xFF;
 			sdio_spi_tx[1] = start_tkn;
 			memcpy(&sdio_spi_tx[2], data, size);
 			sys_put_be16(crc16, &sdio_spi_tx[2 + size]);
-			sdio_spi_tx[4 + size] = 0xFF;
+			memset(&sdio_spi_tx[4 + size], 0xFF, SDIO_SPI_WRITE_RSP_LEN);
+			sdio_spi_ahead_clear();
 			if (sdio_spi_xfer(sdio_spi_tx, sdio_spi_rx,
 					  size + SDIO_SPI_WRITE_OVERHEAD) < 0) {
 				goto exit;
 			}
-			rsp = sdio_spi_rx[4 + size];
+			/* Bytes following the response token are busy or ready polls */
+			sdio_spi_ahead_set(&sdio_spi_rx[4 + size], SDIO_SPI_WRITE_RSP_LEN);
+			rsp = sdio_spi_receive();
 		} else {
+			sdio_spi_ahead_clear();
 			(void)sdio_spi_receive();
 			(void)mmhal_wlan_spi_rw(start_tkn);
 			mmhal_wlan_spi_write_buf(data, size);
@@ -416,6 +451,7 @@ exit:
 		/* Stop token, followed by the first ready poll */
 		sdio_spi_tx[0] = SDIO_SPI_TKN_STOP_TRANSACTION;
 		sdio_spi_tx[1] = 0xFF;
+		sdio_spi_ahead_clear();
 		if ((sdio_spi_xfer(sdio_spi_tx, sdio_spi_rx, 2) == 0) && (sdio_spi_rx[1] == 0xFF)) {
 			return ret;
 		}
@@ -439,6 +475,8 @@ static int sdio_spi_cmd53_get_data(const struct mmhal_wlan_sdio_cmd53_read_args 
 		uint32_t size = byte_cnt;
 		uint16_t rx_crc16;
 		uint8_t token = 0;
+		const uint8_t *head;
+		size_t ahead;
 
 		for (int attempt = 0; attempt < SDIO_SPI_MAX_BUS_ATTEMPTS; attempt++) {
 			token = sdio_spi_receive();
@@ -455,15 +493,25 @@ static int sdio_spi_cmd53_get_data(const struct mmhal_wlan_sdio_cmd53_read_args 
 			size = args->block_size;
 		}
 
+		/* Leading bytes of the block may already have been clocked in */
+		ahead = sdio_spi_ahead_len - sdio_spi_ahead_pos;
+		head = &sdio_spi_ahead[sdio_spi_ahead_pos];
+		__ASSERT_NO_MSG(ahead < size);
+		sdio_spi_ahead_clear();
+
 		if (size <= SDIO_SPI_BLOCK_MAX) {
 			/* Data and CRC in a single transfer */
-			if (sdio_spi_xfer(sdio_spi_idle, sdio_spi_rx, size + 2) < 0) {
+			uint8_t *rx = &sdio_spi_rx[ahead];
+
+			memcpy(sdio_spi_rx, head, ahead);
+			if (sdio_spi_xfer(sdio_spi_idle, rx, size + 2 - ahead) < 0) {
 				return MMHAL_SDIO_OTHER_ERROR;
 			}
 			memcpy(data, sdio_spi_rx, size);
 			rx_crc16 = sys_get_be16(&sdio_spi_rx[size]);
 		} else {
-			mmhal_wlan_spi_read_buf(data, size);
+			memcpy(data, head, ahead);
+			mmhal_wlan_spi_read_buf(data + ahead, size - ahead);
 			rx_crc16 = sdio_spi_receive() << 8;
 			rx_crc16 |= sdio_spi_receive();
 		}
