@@ -28,14 +28,6 @@
 	};
 };
 
-&gpioa {
-	qspi_reset_hog {
-        gpio-hog;
-        gpios = <2 GPIO_ACTIVE_HIGH>;
-        output-high;
-    };
-};
-
 &hci_spi {
 	status = "disabled";
 };

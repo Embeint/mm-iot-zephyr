@@ -296,3 +296,45 @@
 		pinctrl-0 = <&tim4_ch1_pd12 &tim4_ch2_pd13 &tim4_ch3_pd14>;
 	};
 };
+
+/* W25Q16JV 16 Mbit QSPI NOR flash (U1).
+ * The controller also keeps the chip select deasserted, without which the
+ * floating line leaves the flash out of standby and drawing several hundred uA.
+ * No sleep pin state is defined for the same reason.
+ */
+&octospi1 {
+	compatible = "st,stm32-ospi-controller";
+	clock-frequency = <DT_FREQ_M(80)>;
+	st,ssht-enable;
+	op-mode = "MSPI_OP_MODE_CONTROLLER";
+	pinctrl-0 = <&octospim_p1_clk_pa3 &octospim_p1_ncs_pa2
+		     &octospim_p1_io0_pb1 &octospim_p1_io1_pb0
+		     &octospim_p1_io2_pa7 &octospim_p1_io3_pa6>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	w25q16jv: nor-flash@0 {
+		compatible = "jedec,nor";
+		reg = <0>;
+		size = <DT_SIZE_M(16)>; /* 16 Mbits */
+		jedec-id = [ef 40 15];
+		sfdp-bfp = [e5 20 f9 ff ff ff ff 00
+			    44 eb 08 6b 08 3b 42 bb
+			    fe ff ff ff ff ff 00 00
+			    ff ff 40 eb 0c 20 0f 52
+			    10 d8 00 00 36 02 a6 00
+			    82 ea 14 b3 e9 63 76 33
+			    7a 75 7a 75 f7 a2 d5 5c
+			    19 f7 4d ff e9 30 f8 80];
+		mspi-max-frequency = <DT_FREQ_M(80)>;
+		/* 1-1-4 read (0x6B) has no mode bits, which the MSPI API cannot drive */
+		mspi-io-mode = "MSPI_IO_MODE_QUAD_1_1_4";
+		mspi-data-rate = "MSPI_DATA_RATE_SINGLE";
+		mspi-hardware-ce-num = <0>;
+		has-dpd;
+		t-enter-dpd = <3000>;
+		t-exit-dpd = <3000>;
+		zephyr,pm-device-runtime-auto;
+		status = "okay";
+	};
+};
