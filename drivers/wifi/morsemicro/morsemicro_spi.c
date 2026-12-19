@@ -207,6 +207,7 @@ void mmhal_wlan_set_spi_irq_enabled(bool enabled)
 
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/crc.h>
+#include <zephyr/drivers/crc.h>
 
 #define SDIO_SPI_MAX_BUS_ATTEMPTS 200
 #define SDIO_SPI_MAX_RSP_ATTEMPTS 4
@@ -240,6 +241,34 @@ static uint8_t sdio_spi_rx[SDIO_SPI_BOUNCE_LEN] __aligned(4);
 static uint8_t sdio_spi_idle[SDIO_SPI_BOUNCE_LEN] __aligned(4) = {
 	[0 ... SDIO_SPI_BOUNCE_LEN - 1] = 0xFF,
 };
+
+#if defined(CONFIG_CRC_DRIVER) && DT_HAS_CHOSEN(zephyr_crc) &&                                     \
+	DT_NODE_HAS_STATUS_OKAY(DT_CHOSEN(zephyr_crc))
+#define SDIO_SPI_CRC_DEV DEVICE_DT_GET(DT_CHOSEN(zephyr_crc))
+#endif
+
+/* CRC16-XMODEM of a data block, using the CRC accelerator when available */
+static uint16_t sdio_spi_crc16(const uint8_t *data, size_t len)
+{
+#ifdef SDIO_SPI_CRC_DEV
+	struct crc_ctx ctx = {
+		.type = CRC16_ITU_T,
+		.polynomial = CRC16_CCITT_POLY,
+		.seed = 0x0000,
+		.reversed = 0,
+	};
+	int ret;
+
+	if (crc_begin(SDIO_SPI_CRC_DEV, &ctx) == 0) {
+		ret = crc_update(SDIO_SPI_CRC_DEV, &ctx, data, len);
+		/* Finish releases the accelerator, even after a failed update */
+		if ((crc_finish(SDIO_SPI_CRC_DEV, &ctx) == 0) && (ret == 0)) {
+			return ctx.result;
+		}
+	}
+#endif /* SDIO_SPI_CRC_DEV */
+	return crc16_itu_t(0x0000, data, len);
+}
 
 static int sdio_spi_xfer(const uint8_t *tx, uint8_t *rx, size_t len)
 {
@@ -395,7 +424,7 @@ static int sdio_spi_cmd53_put_data(const struct mmhal_wlan_sdio_cmd53_write_args
 	}
 
 	while (cnt > 0) {
-		uint16_t crc16 = crc16_itu_t(0, data, size);
+		uint16_t crc16 = sdio_spi_crc16(data, size);
 		uint8_t rsp;
 
 		if (args->block_size == 0) {
@@ -516,7 +545,7 @@ static int sdio_spi_cmd53_get_data(const struct mmhal_wlan_sdio_cmd53_read_args 
 			rx_crc16 |= sdio_spi_receive();
 		}
 
-		if (crc16_itu_t(0, data, size) != rx_crc16) {
+		if (sdio_spi_crc16(data, size) != rx_crc16) {
 			LOG_WRN("RD: CRC failed");
 			return MMHAL_SDIO_DATA_CRC_ERROR;
 		}
