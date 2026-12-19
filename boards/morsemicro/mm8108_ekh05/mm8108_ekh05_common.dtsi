@@ -190,6 +190,7 @@
 	pinctrl-0 = <&spi1_sck_pe13 &spi1_miso_pe14 &spi1_mosi_pe15>;
 	pinctrl-1 = <&analog_pe13 &analog_pe14 &analog_pe15>;
 	pinctrl-names = "default", "sleep";
+	zephyr,pm-device-runtime-auto;
 	status = "okay";
 	cs-gpios = <&gpioe 12 GPIO_ACTIVE_LOW>;
 };
