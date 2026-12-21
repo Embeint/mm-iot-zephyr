@@ -62,6 +62,12 @@ config WIFI_INIT_PRIORITY
 config WIFI_MORSEMICRO_IF_AUTO_START
 	bool "Wi-Fi interface auto start on boot"
 	default y
+	help
+	  Bring the Wi-Fi interface up automatically at boot. The transceiver
+	  is held in reset while the interface is down and is booted by
+	  net_if_up(), so disabling this keeps the transceiver in reset until
+	  the application brings the interface up. net_if_down() returns the
+	  transceiver to reset.
 
 config WIFI_MORSEMICRO_MAX_TX_POWER_DBM
 	int "Maximum TX power override (dBm)"

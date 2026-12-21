@@ -21,6 +21,7 @@ LOG_MODULE_DECLARE(LOG_MODULE_NAME, CONFIG_WIFI_LOG_LEVEL);
 #endif /* defined(CONFIG_WIFI_MORSEMICRO_UNPATCHED_WORKAROUNDS) */
 #include "mmwlan.h"
 #include "mmwlan_stats.h"
+#include "mmregdb.h"
 #include "mmutils.h"
 
 #define RSN_PARSE_ERR -2
@@ -125,7 +126,9 @@ static void scan_complete_callback(enum mmwlan_scan_state state, void *arg)
 	struct morsemicro_data *dev_data = arg;
 	int status = (state == MMWLAN_SCAN_SUCCESSFUL) ? 0 : -EIO;
 
-	dev_data->sta.status = dev_data->sta.scan_prev_state;
+	if (dev_data->sta.status != WIFI_STATE_INTERFACE_DISABLED) {
+		dev_data->sta.status = dev_data->sta.scan_prev_state;
+	}
 	LOG_DBG("Scanning completed with state %d", state);
 	dev_data->sta.scan_cb(dev_data->sta.iface, status, NULL);
 }
@@ -244,6 +247,10 @@ void morsemicro_connect_timeout_handler(struct k_work *work)
 
 	if (sta->status == WIFI_STATE_COMPLETED) {
 		/* Link came up as the timeout expired */
+		return;
+	}
+	if (sta->status == WIFI_STATE_INTERFACE_DISABLED) {
+		/* Transceiver was shut down as the timeout expired */
 		return;
 	}
 
@@ -500,8 +507,9 @@ static int morsemicro_mgmt_reg_domain(const struct device *dev, struct net_if *i
 	case WIFI_MGMT_SET: {
 		static char country_code[WIFI_COUNTRY_CODE_LEN + 1];
 		char requested[WIFI_COUNTRY_CODE_LEN + 1];
-		enum mmwlan_status status;
-		int ret;
+		struct net_if *sta_iface = dev_data->sta.iface;
+		bool restart;
+		int ret = 0;
 
 		memcpy(requested, domain->country_code, WIFI_COUNTRY_CODE_LEN);
 		requested[WIFI_COUNTRY_CODE_LEN] = '\0';
@@ -513,65 +521,62 @@ static int morsemicro_mgmt_reg_domain(const struct device *dev, struct net_if *i
 			return -EINVAL;
 		}
 
-		mmwlan_scan_abort();
-
-		status = mmwlan_shutdown();
-		if (status != MMWLAN_SUCCESS) {
-			LOG_ERR("Failed cycling interface during region switch\n"
-				"mmwlan_shutdown: err %d",
-				status);
-			return mmwlan_err_to_errno(status);
+		/* The transceiver only runs while the interface is up. Stopping the
+		 * interface shuts it down, starting it again boots into the new region.
+		 * An interface that was requested up without a valid region is started
+		 * once one is set.
+		 */
+		restart = net_if_is_admin_up(sta_iface) || dev_data->if_requested;
+		if (net_if_is_admin_up(sta_iface)) {
+			ret = net_if_down(sta_iface);
+			if (ret < 0) {
+				LOG_ERR("Failed to stop interface for region switch (%d)", ret);
+				return ret;
+			}
 		}
 
 		memcpy(country_code, requested, sizeof(country_code));
+		dev_data->country_code = country_code;
 
-		/* Gets set in wlan_start with valid reg  */
-		dev_data->channel_list = NULL;
-
-		/* 00 check to avoid printing error messages from mmregdb lookup */
-		if (country_code[0] == '0' && country_code[1] == '0') {
-			if (dev_data->mmwlan_state == MMWLAN_INITIALIZED) {
-				mmwlan_deinit();
-				dev_data->mmwlan_state = MMWLAN_UNINITIALIZED;
-				dev_data->sta.status = WIFI_STATE_INTERFACE_DISABLED;
-#if defined(CONFIG_WIFI_MORSEMICRO_AP_MODE)
-				dev_data->ap.status = WIFI_STATE_INTERFACE_DISABLED;
-#endif /* defined(CONFIG_WIFI_MORSEMICRO_AP_MODE) */
+		if (restart) {
+			if (strcmp(country_code, "00") == 0) {
+				/* No valid channels, start once a region is set */
+				dev_data->if_requested = true;
+			} else {
+				ret = net_if_up(sta_iface);
 			}
-			ret = 0;
-		} else {
-			ret = morsemicro_wlan_start(dev_data->sta.iface, dev_data, country_code);
-		}
-
-		/* netif down when no valid channels (invalid reg) */
-		if (dev_data->channel_list == NULL && net_if_is_up(dev_data->sta.iface)) {
-			net_if_down(dev_data->sta.iface);
 		}
 
 		return ret;
 	}
 
 	case WIFI_MGMT_GET: {
+		const struct mmwlan_s1g_channel_list *channel_list = dev_data->channel_list;
 
-		if (dev_data->channel_list == NULL) {
+		if ((channel_list == NULL) && (dev_data->country_code != NULL) &&
+		    (strcmp(dev_data->country_code, "00") != 0)) {
+			/* Transceiver not running, report the region it will boot into */
+			channel_list = mmwlan_lookup_regulatory_domain(get_regulatory_db(),
+								       dev_data->country_code);
+		}
+
+		if (channel_list == NULL) {
 			domain->country_code[0] = '0';
 			domain->country_code[1] = '0';
 			domain->num_channels = 0;
 			return 0;
 		}
 
-		memcpy(domain->country_code, dev_data->channel_list->country_code,
-		       WIFI_COUNTRY_CODE_LEN);
+		memcpy(domain->country_code, channel_list->country_code, WIFI_COUNTRY_CODE_LEN);
 		domain->num_channels = 0;
 
 		if (domain->chan_info == NULL) {
 			return 0;
 		}
 
-		domain->num_channels = MIN(dev_data->channel_list->num_channels, MAX_REG_CHAN_NUM);
+		domain->num_channels = MIN(channel_list->num_channels, MAX_REG_CHAN_NUM);
 		for (unsigned int i = 0; i < domain->num_channels; i++) {
-			const struct mmwlan_s1g_channel *channel =
-				&dev_data->channel_list->channels[i];
+			const struct mmwlan_s1g_channel *channel = &channel_list->channels[i];
 
 			domain->chan_info[i].center_frequency = channel->centre_freq_hz / 1000000;
 			domain->chan_info[i].max_power = channel->max_tx_eirp_dbm;
@@ -805,6 +810,11 @@ static int morsemicro_mgmt_ap_enable(const struct device *dev, struct net_if *if
 	uint16_t s1g_chan_num;
 	uint8_t pri_1mhz_chan_idx;
 	uint8_t pri_bw_mhz;
+
+	if (dev_data->mmwlan_state == MMWLAN_UNINITIALIZED) {
+		/* Transceiver only runs while the STA interface is up */
+		return -ENODEV;
+	}
 
 	size_t ssid_len = MIN(sizeof(ap_args->ssid), params->ssid_length);
 

@@ -231,6 +231,14 @@ static void mmnetif_vif_state(const struct mmwlan_vif_state *state, void *arg)
 	struct morsemicro_vif_data *vif_data = (struct morsemicro_vif_data *)arg;
 	NET_ASSERT(vif_data != NULL);
 
+	if (vif_data->status == WIFI_STATE_INTERFACE_DISABLED) {
+		/* Transceiver is being shut down by morsemicro_iface_stop(), which already
+		 * updated the interface state. The interface lock is held by net_if_down()
+		 * at that point, so it must not be taken here.
+		 */
+		return;
+	}
+
 	if (state->link_state == MMWLAN_LINK_DOWN) {
 		net_if_dormant_on(vif_data->iface);
 		/* Report the loss of an established link, whatever the cause */
@@ -306,6 +314,7 @@ int morsemicro_wlan_start(struct net_if *iface, struct morsemicro_data *dev_data
 	channel_list = mmwlan_lookup_regulatory_domain(get_regulatory_db(), country_code);
 
 	mmwlan_init();
+	dev_data->mmwlan_state = MMWLAN_INITIALIZED;
 #if CONFIG_WIFI_MORSEMICRO_MAX_TX_POWER_DBM < 30
 	/* Override is reset by mmwlan_init(), so must be reapplied on every start */
 	status = mmwlan_override_max_tx_power(CONFIG_WIFI_MORSEMICRO_MAX_TX_POWER_DBM);
@@ -320,16 +329,14 @@ int morsemicro_wlan_start(struct net_if *iface, struct morsemicro_data *dev_data
 	status = mmwlan_boot(&boot_args);
 	if (status != MMWLAN_SUCCESS) {
 		LOG_DBG("mmwlan_boot failed with code %d", status);
-		return mmwlan_err_to_errno(status);
+		goto error;
 	}
-
-	dev_data->mmwlan_state = MMWLAN_INITIALIZED;
 
 	if (!IS_ENABLED(CONFIG_WIFI_MORSEMICRO_POWERSAVE)) {
 		status = mmwlan_set_power_save_mode(MMWLAN_PS_DISABLED);
 		if (status != MMWLAN_SUCCESS) {
 			LOG_DBG("mmwlan_set_power_save_mode failed with code %d", status);
-			return mmwlan_err_to_errno(status);
+			goto error;
 		}
 	}
 
@@ -337,33 +344,27 @@ int morsemicro_wlan_start(struct net_if *iface, struct morsemicro_data *dev_data
 	status = mmwlan_get_vif_mac_addr(dev_data->sta.vif, dev_data->sta.mac_addr);
 	if (status != MMWLAN_SUCCESS) {
 		LOG_DBG("mmwlan_get_vif_mac_addr failed with code %d", status);
-		return mmwlan_err_to_errno(status);
+		goto error;
 	}
 
-	/* net_if_set_link_addr() refuses to run while the iface is running. Dormant
-	 * first so the transient down/up doesn't trigger DHCP/autoconf.
+	/* Called from the interface start hook, before net_if_up() marks the
+	 * interface as running, so the link address can be updated directly.
 	 */
-	net_if_dormant_on(iface);
-
-	net_if_down(iface);
-
 	if (net_if_set_link_addr(iface, dev_data->sta.mac_addr, MMWLAN_MAC_ADDR_LEN,
 				 NET_LINK_ETHERNET)) {
 		LOG_ERR("Failed to set link address");
 	}
 
-	net_if_up(iface);
-
 	status = mmwlan_register_rx_pkt_ext_cb(dev_data->sta.vif, mmnetif_rx, &dev_data->sta);
 	if (status != MMWLAN_SUCCESS) {
 		LOG_DBG("mmwlan_register_rx_pkt_ext_cb failed with code %d", status);
-		return mmwlan_err_to_errno(status);
+		goto error;
 	}
 
 	status = mmwlan_register_vif_state_cb(dev_data->sta.vif, mmnetif_vif_state, &dev_data->sta);
 	if (status != MMWLAN_SUCCESS) {
 		LOG_DBG("mmwlan_register_vif_state_cb failed with code %d", status);
-		return mmwlan_err_to_errno(status);
+		goto error;
 	}
 
 #if defined(CONFIG_WIFI_MORSEMICRO_AP_MODE)
@@ -373,13 +374,13 @@ int morsemicro_wlan_start(struct net_if *iface, struct morsemicro_data *dev_data
 	status = mmwlan_register_rx_pkt_ext_cb(dev_data->ap.vif, mmnetif_rx, &dev_data->ap);
 	if (status != MMWLAN_SUCCESS) {
 		LOG_DBG("mmwlan_register_rx_pkt_ext_cb (AP) failed with code %d", status);
-		return mmwlan_err_to_errno(status);
+		goto error;
 	}
 
 	status = mmwlan_register_vif_state_cb(dev_data->ap.vif, mmnetif_vif_state, &dev_data->ap);
 	if (status != MMWLAN_SUCCESS) {
 		LOG_DBG("mmwlan_register_vif_state_cb (AP) failed with code %d", status);
-		return mmwlan_err_to_errno(status);
+		goto error;
 	}
 #endif /* defined(CONFIG_WIFI_MORSEMICRO_AP_MODE) */
 
@@ -391,7 +392,7 @@ int morsemicro_wlan_start(struct net_if *iface, struct morsemicro_data *dev_data
 	status = mmwlan_get_version(&dev_data->version);
 	if (status != MMWLAN_SUCCESS) {
 		LOG_DBG("mmwlan_get_version failed with code %d", status);
-		return mmwlan_err_to_errno(status);
+		goto error;
 	}
 
 	LOG_DBG("Morse Micro firmware version %s, morselib version %s, Morse Micro chip ID "
@@ -405,6 +406,88 @@ int morsemicro_wlan_start(struct net_if *iface, struct morsemicro_data *dev_data
 	dev_data->sta.status = WIFI_STATE_INACTIVE;
 	memcpy(&dev_data->sta.sta_args, &init_args, sizeof(struct mmwlan_sta_args));
 
+	return 0;
+
+error:
+	/* Return the transceiver to reset, the interface stays down */
+	(void)mmwlan_shutdown();
+	mmwlan_deinit();
+	dev_data->mmwlan_state = MMWLAN_UNINITIALIZED;
+	dev_data->channel_list = NULL;
+	return mmwlan_err_to_errno(status);
+}
+
+static int morsemicro_iface_start(const struct device *dev, struct net_if *iface)
+{
+	struct morsemicro_data *dev_data = dev->data;
+
+	dev_data->if_requested = true;
+
+	if (dev_data->mmwlan_state == MMWLAN_INITIALIZED) {
+		return 0;
+	}
+
+	if (strcmp(dev_data->country_code, "00") == 0) {
+		/* Booted later by morsemicro_mgmt_reg_domain() once a region is set */
+		LOG_INF("No region configured, transceiver held in reset");
+		return -ENETDOWN;
+	}
+
+	LOG_DBG("%s: booting transceiver (region %s)", __func__, dev_data->country_code);
+	return morsemicro_wlan_start(iface, dev_data, dev_data->country_code);
+}
+
+static void morsemicro_vif_stop(struct morsemicro_vif_data *vif_data)
+{
+	if (vif_data->iface == NULL) {
+		return;
+	}
+
+	if (vif_data->vif == MMWLAN_VIF_STA) {
+		(void)k_work_cancel_delayable(&vif_data->connect_timeout);
+		if (vif_data->status == WIFI_STATE_COMPLETED) {
+			wifi_mgmt_raise_disconnect_result_event(vif_data->iface,
+								WIFI_REASON_DISCONN_USER_REQUEST);
+		}
+	}
+
+	/* Also tells mmnetif_vif_state() to ignore the link changes caused by the shutdown */
+	vif_data->status = WIFI_STATE_INTERFACE_DISABLED;
+	vif_data->disconnect_requested = false;
+	net_if_dormant_on(vif_data->iface);
+}
+
+static int morsemicro_iface_stop(const struct device *dev, struct net_if *iface)
+{
+	struct morsemicro_data *dev_data = dev->data;
+	enum mmwlan_status status;
+
+	dev_data->if_requested = false;
+
+	if (dev_data->mmwlan_state == MMWLAN_UNINITIALIZED) {
+		return 0;
+	}
+
+	LOG_DBG("%s: shutting down transceiver", __func__);
+
+	morsemicro_vif_stop(&dev_data->sta);
+#if defined(CONFIG_WIFI_MORSEMICRO_AP_MODE)
+	morsemicro_vif_stop(&dev_data->ap);
+#endif /* defined(CONFIG_WIFI_MORSEMICRO_AP_MODE) */
+
+	mmwlan_scan_abort();
+
+	/* Holds the transceiver in reset through mmhal_wlan_deinit() */
+	status = mmwlan_shutdown();
+	if (status != MMWLAN_SUCCESS) {
+		LOG_ERR("mmwlan_shutdown failed with code %d", status);
+		return mmwlan_err_to_errno(status);
+	}
+	mmwlan_deinit();
+
+	dev_data->mmwlan_state = MMWLAN_UNINITIALIZED;
+	dev_data->channel_list = NULL;
+	net_if_carrier_off(iface);
 	return 0;
 }
 
@@ -444,13 +527,14 @@ void morsemicro_iface_init(struct net_if *iface)
 		region = CONFIG_WIFI_MORSEMICRO_REGION;
 	}
 
-	if (morsemicro_wlan_start(iface, dev_data, region) != 0) {
-		LOG_DBG("%s: mmwlan start failed, interface left down", __func__);
-	}
+	/* The transceiver stays in reset until the interface is brought up */
+	dev_data->country_code = region;
 }
 
 const struct net_wifi_mgmt_offload morsemicro_net_mgmt_ops = {
 	.wifi_iface.iface_api.init = morsemicro_iface_init,
+	.wifi_iface.start = morsemicro_iface_start,
+	.wifi_iface.stop = morsemicro_iface_stop,
 	.wifi_iface.send = mmnetif_tx,
 	.wifi_mgmt_api = &morsemicro_wifi_mgmt_ops,
 };

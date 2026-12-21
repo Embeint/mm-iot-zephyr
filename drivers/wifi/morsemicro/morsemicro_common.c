@@ -60,9 +60,8 @@ int morsemicro_init(const struct device *dev)
 		LOG_ERR("%s: device %s is not ready", dev->name, cfg->resetn.port->name);
 		return -ENODEV;
 	}
-	/* Hold the transceiver in reset until mmwlan_boot() releases it through
-	 * mmhal_wlan_hard_reset(). The boot is skipped without a valid region,
-	 * which would otherwise leave the chip powered and idling indefinitely.
+	/* Hold the transceiver in reset until the network interface is brought up,
+	 * at which point mmwlan_boot() releases it through mmhal_wlan_hard_reset().
 	 */
 	gpio_pin_configure_dt(&cfg->resetn, GPIO_OUTPUT_ACTIVE);
 

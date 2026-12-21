@@ -84,6 +84,8 @@ struct morsemicro_data {
 	const char *country_code;
 	const struct mmwlan_s1g_channel_list *channel_list;
 	enum mmwlan_state mmwlan_state;
+	/* Interface was requested up, possibly without a valid region to boot into */
+	bool if_requested;
 	struct mmwlan_version version;
 	struct gpio_callback busy_cb;
 
@@ -118,6 +120,10 @@ int morsemicro_region_validate(const char *country_code);
 
 /**
  * @brief Starts mmlwan with the provided domain
+ *
+ * Boots the transceiver. Must only be called while @p iface is not running,
+ * i.e. from the interface start hook. On failure the transceiver is returned
+ * to reset.
  *
  * @param[in] iface: net_if being brought up.
  * @param[in] data: driver data for iface.
