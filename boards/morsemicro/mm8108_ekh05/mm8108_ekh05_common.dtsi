@@ -125,6 +125,10 @@
 	apb3-prescaler = <1>;
 };
 
+&pwr {
+	power-supply = "smps";
+};
+
 &gpioa {
 	status = "okay";
 };
